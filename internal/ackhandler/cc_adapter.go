@@ -74,3 +74,25 @@ func (a *ccAdapter) SetApplicationLimited(limited bool) {
 		cc.SetApplicationLimited(limited)
 	}
 }
+
+func (a *ccAdapter) OnPacketSentDetail(sentTime time.Time, bytesInFlight protocol.ByteCount, space congestion.PacketSpace, packetNumber protocol.PacketNumber, bytes protocol.ByteCount, isRetransmittable bool) bool {
+	if cc, ok := a.CC.(congestion.PacketSentDetailObserver); ok {
+		cc.OnPacketSentDetail(sentTime, congestion.ByteCount(bytesInFlight), space, congestion.PacketNumber(packetNumber), congestion.ByteCount(bytes), isRetransmittable)
+		return true
+	}
+	return false
+}
+
+func (a *ccAdapter) OnCongestionEventDetail(event *congestion.CongestionEventDetail) bool {
+	if cc, ok := a.CC.(congestion.DetailedCongestionObserver); ok {
+		cc.OnCongestionEventDetail(event)
+		return true
+	}
+	return false
+}
+
+func (a *ccAdapter) OnPacketNeutered(number congestion.PacketNumber) {
+	if cc, ok := a.CC.(congestion.PacketNeuterObserver); ok {
+		cc.OnPacketNeutered(number)
+	}
+}

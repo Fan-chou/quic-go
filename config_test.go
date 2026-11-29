@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/olicesx/quic-go/congestion"
 	"github.com/olicesx/quic-go/internal/protocol"
 	"github.com/olicesx/quic-go/logging"
 	"github.com/olicesx/quic-go/quicvarint"
@@ -86,7 +87,7 @@ func configWithNonZeroNonFunctionFields(t *testing.T) *Config {
 		}
 
 		switch fn := typ.Field(i).Name; fn {
-		case "GetConfigForClient", "RequireAddressValidation", "GetLogWriter", "AllowConnectionWindowIncrease", "Tracer", "CapabilityCallback":
+		case "GetConfigForClient", "RequireAddressValidation", "GetLogWriter", "AllowConnectionWindowIncrease", "Tracer", "CapabilityCallback", "CongestionControlFactory":
 			// Can't compare functions.
 		case "Versions":
 			f.Set(reflect.ValueOf([]Version{1, 2, 3}))
@@ -135,12 +136,16 @@ func configWithNonZeroNonFunctionFields(t *testing.T) *Config {
 
 func TestConfigCloning(t *testing.T) {
 	t.Run("function fields", func(t *testing.T) {
-		var calledAllowConnectionWindowIncrease, calledTracer bool
+		var calledAllowConnectionWindowIncrease, calledTracer, calledCCFactory bool
 		c1 := &Config{
 			GetConfigForClient:            func(info *ClientHelloInfo) (*Config, error) { return nil, errors.New("nope") },
 			AllowConnectionWindowIncrease: func(Connection, uint64) bool { calledAllowConnectionWindowIncrease = true; return true },
 			Tracer: func(context.Context, logging.Perspective, ConnectionID) *logging.ConnectionTracer {
 				calledTracer = true
+				return nil
+			},
+			CongestionControlFactory: func(congestion.ByteCount) congestion.CongestionControl {
+				calledCCFactory = true
 				return nil
 			},
 		}
@@ -151,6 +156,11 @@ func TestConfigCloning(t *testing.T) {
 		require.EqualError(t, err, "nope")
 		c2.Tracer(context.Background(), logging.PerspectiveClient, protocol.ConnectionID{})
 		require.True(t, calledTracer)
+		c2.CongestionControlFactory(1200)
+		require.True(t, calledCCFactory)
+		calledCCFactory = false
+		populateConfig(c1).CongestionControlFactory(1200)
+		require.True(t, calledCCFactory)
 	})
 
 	t.Run("clones non-function fields", func(t *testing.T) {

@@ -354,6 +354,9 @@ type Config struct {
 	EnableDatagrams    bool
 	Tracer             func(context.Context, logging.Perspective, ConnectionID) *logging.ConnectionTracer
 	CapabilityCallback func(n int64)
+	// CongestionControlFactory, when non-nil, constructs the connection's
+	// congestion controller before any packets are sent.
+	CongestionControlFactory func(initialMaxDatagramSize congestion.ByteCount) congestion.CongestionControl
 }
 
 // ClientHelloInfo contains information about an incoming connection attempt.

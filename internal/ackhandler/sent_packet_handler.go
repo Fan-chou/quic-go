@@ -85,11 +85,13 @@ type sentPacketHandler struct {
 	// Only applies to the application-data packet number space.
 	lowestNotConfirmedAcked protocol.PacketNumber
 
-	ackedPackets     []*packet // to avoid allocations in detectAndRemoveAckedPackets
-	ackedPacketsInfo []congestionExt.AckedPacketInfo
-	lostPacketsInfo  []congestionExt.LostPacketInfo
+	ackedPackets          []*packet // to avoid allocations in detectAndRemoveAckedPackets
+	ackedPacketsInfo      []congestionExt.AckedPacketInfo
+	lostPacketsInfo       []congestionExt.LostPacketInfo
+	congestionEventDetail congestionExt.CongestionEventDetail
 
-	bytesInFlight protocol.ByteCount
+	bytesInFlight   protocol.ByteCount
+	maxDatagramSize protocol.ByteCount
 
 	congestion      congestion.SendAlgorithmWithDebugInfos
 	congestionMutex sync.RWMutex
@@ -148,6 +150,7 @@ func newSentPacketHandler(
 		initialPackets:                 newPacketNumberSpace(initialPN, false),
 		handshakePackets:               newPacketNumberSpace(0, false),
 		appDataPackets:                 newPacketNumberSpace(0, true),
+		maxDatagramSize:                initialMaxDatagramSize,
 		rttStats:                       rttStats,
 		congestion:                     congestion,
 		perspective:                    pers,
@@ -204,11 +207,16 @@ func (h *sentPacketHandler) DropPackets(encLevel protocol.EncryptionLevel, now t
 		// and not when the client drops 0-RTT keys when the handshake completes.
 		// When 0-RTT is rejected, all application data sent so far becomes invalid.
 		// Delete the packets from the history and remove them from bytes_in_flight.
+		cc := h.getCongestionControl()
+		neuter, _ := cc.(interface{ OnPacketNeutered(congestionExt.PacketNumber) })
 		h.appDataPackets.history.Iterate(func(p *packet) (bool, error) {
 			if p.EncryptionLevel != protocol.Encryption0RTT && !p.skippedPacket {
 				return false, nil
 			}
 			h.removeFromBytesInFlight(p)
+			if neuter != nil && !p.skippedPacket {
+				neuter.OnPacketNeutered(congestionExt.PacketNumber(p.PacketNumber))
+			}
 			h.appDataPackets.history.Remove(p.PacketNumber)
 			return true, nil
 		})
@@ -281,7 +289,11 @@ func (h *sentPacketHandler) SentPacket(
 	}
 
 	cc := h.getCongestionControl()
-	cc.OnPacketSent(t, h.bytesInFlight, pn, size, isAckEliciting)
+	if detail, ok := cc.(interface {
+		OnPacketSentDetail(time.Time, protocol.ByteCount, congestionExt.PacketSpace, protocol.PacketNumber, protocol.ByteCount, bool) bool
+	}); !ok || !detail.OnPacketSentDetail(t, h.bytesInFlight, packetSpaceForLevel(encLevel), pn, size, isAckEliciting) {
+		cc.OnPacketSent(t, h.bytesInFlight, pn, size, isAckEliciting)
+	}
 
 	if encLevel == protocol.Encryption1RTT && h.ecnTracker != nil {
 		h.ecnTracker.SentPacket(pn, ecn)
@@ -377,8 +389,17 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 	}
 
 	// Only inform the ECN tracker about new 1-RTT ACKs if the ACK increases the largest acked.
+	var ecnDelta congestionExt.ECNDelta
 	if encLevel == protocol.Encryption1RTT && h.ecnTracker != nil && largestAcked > pnSpace.largestAcked {
 		congested := h.ecnTracker.HandleNewlyAcked(ackedPackets, int64(ack.ECT0), int64(ack.ECT1), int64(ack.ECNCE))
+		if reporter, ok := h.ecnTracker.(interface {
+			LastAckedECNDelta() (ect0, ect1, ecnce int64, valid bool)
+		}); ok {
+			ecnDelta.ECT0, ecnDelta.ECT1, ecnDelta.ECNCE, ecnDelta.Valid = reporter.LastAckedECNDelta()
+		} else if congested {
+			ecnDelta.ECNCE = 1
+			ecnDelta.Valid = true
+		}
 		if congested {
 			cc.OnCongestionEvent(largestAcked, 0, priorInFlight)
 		}
@@ -387,6 +408,7 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 	pnSpace.largestAcked = max(pnSpace.largestAcked, largestAcked)
 
 	if err := h.detectLostPackets(rcvTime, encLevel, cc); err != nil {
+		h.resetEventSlices()
 		return false, err
 	}
 	h.ackedPacketsInfo = h.ackedPacketsInfo[:0]
@@ -406,16 +428,14 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 		putPacket(p)
 	}
 
-	if cex, ok := cc.(congestion.SendAlgorithmEx); ok &&
-		(len(h.ackedPacketsInfo) != 0 || len(h.lostPacketsInfo) != 0) {
-		cex.OnCongestionEventEx(priorInFlight, rcvTime, h.ackedPacketsInfo, h.lostPacketsInfo)
+	if len(h.ackedPacketsInfo) != 0 || len(h.lostPacketsInfo) != 0 || (ecnDelta.Valid && ecnDelta.ECNCE > 0) {
+		h.dispatchCongestionEvent(cc, encLevel, priorInFlight, rcvTime, ecnDelta, false)
 	}
 
 	// After this point, we must not use ackedPackets any longer!
-	// We've already returned the buffers.
-	ackedPackets = nil       //nolint:ineffassign // This is just to be on the safe side.
-	h.ackedPacketsInfo = nil //nolint:ineffassign // This is just to be on the safe side.
-	h.lostPacketsInfo = nil  //nolint:ineffassign // This is just to be on the safe side.
+	// We've already returned the buffers. Retain slice capacity for reuse.
+	ackedPackets = nil //nolint:ineffassign // This is just to be on the safe side.
+	h.resetEventSlices()
 
 	// Reset the pto_count unless the client is unsure if the server has validated the client's address.
 	if h.peerCompletedAddressValidation {
@@ -699,11 +719,15 @@ func (h *sentPacketHandler) detectLostPackets(
 				h.queueFramesForRetransmission(p)
 				if !p.IsPathMTUProbePacket {
 					cc.OnCongestionEvent(p.PacketNumber, p.Length, priorInFlight)
+					h.lostPacketsInfo = append(h.lostPacketsInfo, congestionExt.LostPacketInfo{
+						PacketNumber: congestionExt.PacketNumber(p.PacketNumber),
+						BytesLost:    congestionExt.ByteCount(p.Length),
+					})
+				} else if encLevel == protocol.Encryption1RTT || encLevel == protocol.Encryption0RTT {
+					if neuter, ok := cc.(interface{ OnPacketNeutered(congestionExt.PacketNumber) }); ok {
+						neuter.OnPacketNeutered(congestionExt.PacketNumber(p.PacketNumber))
+					}
 				}
-				h.lostPacketsInfo = append(h.lostPacketsInfo, congestionExt.LostPacketInfo{
-					PacketNumber: congestionExt.PacketNumber(p.PacketNumber),
-					BytesLost:    congestionExt.ByteCount(p.Length),
-				})
 				if encLevel == protocol.Encryption1RTT && h.ecnTracker != nil {
 					h.ecnTracker.LostPacket(p.PacketNumber)
 				}
@@ -725,7 +749,17 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now time.Time) error {
 			h.tracer.LossTimerExpired(logging.TimerTypeACK, encLevel)
 		}
 		// Early retransmit or time loss detection
-		return h.detectLostPackets(now, encLevel, h.getCongestionControl())
+		cc := h.getCongestionControl()
+		priorInFlight := h.bytesInFlight
+		if err := h.detectLostPackets(now, encLevel, cc); err != nil {
+			h.resetEventSlices()
+			return err
+		}
+		if len(h.lostPacketsInfo) > 0 {
+			h.dispatchCongestionEvent(cc, encLevel, priorInFlight, now, congestionExt.ECNDelta{}, true)
+		}
+		h.resetEventSlices()
+		return nil
 	}
 
 	// PTO
@@ -868,7 +902,11 @@ func (h *sentPacketHandler) TimeUntilSend() time.Time {
 }
 
 func (h *sentPacketHandler) SetMaxDatagramSize(s protocol.ByteCount) {
-	h.getCongestionControl().SetMaxDatagramSize(s)
+	h.congestionMutex.Lock()
+	h.maxDatagramSize = s
+	cc := h.congestion
+	h.congestionMutex.Unlock()
+	cc.SetMaxDatagramSize(s)
 }
 
 func (h *sentPacketHandler) isAmplificationLimited() bool {
@@ -889,6 +927,11 @@ func (h *sentPacketHandler) QueueProbePacket(encLevel protocol.EncryptionLevel) 
 	// Call DeclareLost before queueFramesForRetransmission, which clears the packet's frames.
 	pnSpace.history.DeclareLost(p.PacketNumber)
 	h.removeFromBytesInFlight(p)
+	if encLevel == protocol.Encryption1RTT || encLevel == protocol.Encryption0RTT {
+		if neuter, ok := h.getCongestionControl().(interface{ OnPacketNeutered(congestionExt.PacketNumber) }); ok {
+			neuter.OnPacketNeutered(congestionExt.PacketNumber(p.PacketNumber))
+		}
+	}
 	h.queueFramesForRetransmission(p)
 	return true
 }
@@ -971,6 +1014,9 @@ func (h *sentPacketHandler) getCongestionControl() congestion.SendAlgorithmWithD
 func (h *sentPacketHandler) SetCongestionControl(cc congestionExt.CongestionControl) {
 	h.congestionMutex.Lock()
 	cc.SetRTTStatsProvider(h.rttStats)
+	if h.maxDatagramSize > 0 {
+		cc.SetMaxDatagramSize(congestionExt.ByteCount(h.maxDatagramSize))
+	}
 	if observer, ok := cc.(congestionExt.ApplicationLimitedController); ok {
 		observer.SetApplicationLimited(false)
 	}
@@ -978,13 +1024,70 @@ func (h *sentPacketHandler) SetCongestionControl(cc congestionExt.CongestionCont
 	h.congestionMutex.Unlock()
 }
 
+func packetSpaceForLevel(encLevel protocol.EncryptionLevel) congestionExt.PacketSpace {
+	switch encLevel {
+	case protocol.EncryptionInitial:
+		return congestionExt.PacketSpaceInitial
+	case protocol.EncryptionHandshake:
+		return congestionExt.PacketSpaceHandshake
+	default:
+		return congestionExt.PacketSpaceApplicationData
+	}
+}
+
+func (h *sentPacketHandler) dispatchCongestionEvent(
+	cc congestion.SendAlgorithmWithDebugInfos,
+	encLevel protocol.EncryptionLevel,
+	priorInFlight protocol.ByteCount,
+	eventTime time.Time,
+	ecnDelta congestionExt.ECNDelta,
+	isLossTimeout bool,
+) {
+	if detail, ok := cc.(interface {
+		OnCongestionEventDetail(*congestionExt.CongestionEventDetail) bool
+	}); ok {
+		leastUnacked := congestionExt.InvalidPacketNumber
+		if pnSpace := h.getPacketNumberSpace(encLevel); pnSpace != nil {
+			if first := pnSpace.history.FirstOutstanding(); first != nil {
+				leastUnacked = congestionExt.PacketNumber(first.PacketNumber)
+			}
+		}
+		h.congestionEventDetail = congestionExt.CongestionEventDetail{
+			Space:           packetSpaceForLevel(encLevel),
+			EventTime:       eventTime,
+			PriorInFlight:   congestionExt.ByteCount(priorInFlight),
+			CurrentInFlight: congestionExt.ByteCount(h.bytesInFlight),
+			LeastUnacked:    leastUnacked,
+			AckedPackets:    h.ackedPacketsInfo,
+			LostPackets:     h.lostPacketsInfo,
+			ECN:             ecnDelta,
+			IsLossTimeout:   isLossTimeout,
+		}
+		if detail.OnCongestionEventDetail(&h.congestionEventDetail) {
+			return
+		}
+	}
+	if cex, ok := cc.(congestion.SendAlgorithmEx); ok &&
+		(len(h.ackedPacketsInfo) != 0 || len(h.lostPacketsInfo) != 0) {
+		cex.OnCongestionEventEx(priorInFlight, eventTime, h.ackedPacketsInfo, h.lostPacketsInfo)
+	}
+}
+
+func (h *sentPacketHandler) resetEventSlices() {
+	clear(h.ackedPacketsInfo)
+	h.ackedPacketsInfo = h.ackedPacketsInfo[:0]
+	clear(h.lostPacketsInfo)
+	h.lostPacketsInfo = h.lostPacketsInfo[:0]
+	h.congestionEventDetail = congestionExt.CongestionEventDetail{}
+}
+
 // OnApplicationLimited is an optional send-loop hook, not an ACK-time guess.
 func (h *sentPacketHandler) OnApplicationLimited() {
 	controller := h.getCongestionControl()
 	// Empty application queues do not prove that the application constrained
-	// delivery when the congestion window is already full. Read both values
-	// here on the send loop, where packet accounting is authoritative.
-	if h.bytesInFlight >= controller.GetCongestionWindow() {
+	// delivery when the congestion window is already full (including within one
+	// packet of cwnd, where another full packet cannot fit).
+	if h.bytesInFlight+h.maxDatagramSize >= controller.GetCongestionWindow() {
 		return
 	}
 	if cc, ok := controller.(interface{ SetApplicationLimited(bool) }); ok {

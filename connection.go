@@ -283,6 +283,11 @@ var newConnection = func(
 		s.tracer,
 		s.logger,
 	)
+	if s.config.CongestionControlFactory != nil {
+		if cc := s.config.CongestionControlFactory(congestion.ByteCount(s.config.InitialPacketSize)); cc != nil {
+			s.sentPacketHandler.SetCongestionControl(cc)
+		}
+	}
 	s.currentMTU.Store(uint32(s.config.InitialPacketSize))
 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxDatagramPayloadSize(protocol.ByteCount(s.config.InitialPacketSize), s.connIDManager.ActiveConnIDLen())))
 	statelessResetToken := statelessResetter.GetStatelessResetToken(srcConnID)
@@ -396,6 +401,11 @@ var newClientConnection = func(
 		s.tracer,
 		s.logger,
 	)
+	if s.config.CongestionControlFactory != nil {
+		if cc := s.config.CongestionControlFactory(congestion.ByteCount(s.config.InitialPacketSize)); cc != nil {
+			s.sentPacketHandler.SetCongestionControl(cc)
+		}
+	}
 	s.currentMTU.Store(uint32(s.config.InitialPacketSize))
 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxDatagramPayloadSize(protocol.ByteCount(s.config.InitialPacketSize), s.connIDManager.ActiveConnIDLen())))
 	oneRTTStream := newCryptoStream()

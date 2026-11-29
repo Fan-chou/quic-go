@@ -45,6 +45,9 @@ type ecnTracker struct {
 	numSentECT0, numSentECT1                  int64
 	numAckedECT0, numAckedECT1, numAckedECNCE int64
 
+	lastNewECT0, lastNewECT1, lastNewECNCE int64
+	lastDeltaValid                         bool
+
 	tracer *logging.ConnectionTracer
 	logger utils.Logger
 }
@@ -145,6 +148,8 @@ func (e *ecnTracker) LostPacket(pn protocol.PacketNumber) {
 // It must only be called for ACK frames that increase the largest acknowledged packet number,
 // see section 13.4.2.1 of RFC 9000.
 func (e *ecnTracker) HandleNewlyAcked(packets []*packet, ect0, ect1, ecnce int64) (congested bool) {
+	e.lastNewECT0, e.lastNewECT1, e.lastNewECNCE = 0, 0, 0
+	e.lastDeltaValid = false
 	if e.state == ecnStateFailed {
 		return false
 	}
@@ -258,7 +263,17 @@ func (e *ecnTracker) HandleNewlyAcked(packets []*packet, ect0, ect1, ecnce int64
 
 	// Don't trust CE marks before having confirmed ECN capability of the path.
 	// Otherwise, mangling would be misinterpreted as actual congestion.
+	if e.state == ecnStateCapable {
+		e.lastNewECT0 = newECT0
+		e.lastNewECT1 = newECT1
+		e.lastNewECNCE = newECNCE
+		e.lastDeltaValid = true
+	}
 	return e.state == ecnStateCapable && newECNCE > 0
+}
+
+func (e *ecnTracker) LastAckedECNDelta() (ect0, ect1, ecnce int64, valid bool) {
+	return e.lastNewECT0, e.lastNewECT1, e.lastNewECNCE, e.lastDeltaValid
 }
 
 // failIfMangled fails ECN validation if all testing packets are lost or CE-marked.
