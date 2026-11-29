@@ -86,16 +86,23 @@ func (f *framer) HasData() bool {
 	return len(f.streamsWithControlFrames) > 0 || len(f.controlFrames) > 0 || len(f.pathResponses) > 0
 }
 
-// HasFlowControlBlockedStreams reports whether any stream has pending data
-// blocked by connection-level or stream-level flow control (not exhausted
-// application supply).
-func (f *framer) HasFlowControlBlockedStreams() bool {
+// HasPendingData reports whether the framer has any sendable frames or any
+// stream with pending data blocked by connection-level or stream-level flow
+// control. Checking streamQueue and both blocked maps under a single mutex
+// acquisition avoids missing a stream moved back to streamQueue by a concurrent
+// Write/AddActiveStream between separate lock acquisitions.
+func (f *framer) HasPendingData() bool {
 	f.mutex.Lock()
-	defer f.mutex.Unlock()
-	if f.hasLiveBlockedStreamLocked(f.connBlockedStreams) {
+	hasPending := !f.streamQueue.Empty() ||
+		f.hasLiveBlockedStreamLocked(f.connBlockedStreams) ||
+		f.hasLiveBlockedStreamLocked(f.streamBlockedStreams)
+	f.mutex.Unlock()
+	if hasPending {
 		return true
 	}
-	return f.hasLiveBlockedStreamLocked(f.streamBlockedStreams)
+	f.controlFrameMutex.Lock()
+	defer f.controlFrameMutex.Unlock()
+	return len(f.streamsWithControlFrames) > 0 || len(f.controlFrames) > 0 || len(f.pathResponses) > 0
 }
 
 func (f *framer) hasLiveBlockedStreamLocked(streams map[protocol.StreamID]sendStreamI) bool {

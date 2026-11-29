@@ -110,8 +110,8 @@ func TestApplicationLimitedIgnoresFlowControlBlockedStreams(t *testing.T) {
 			if f.HasData() {
 				t.Fatal("flow-control-blocked stream must not make framer.HasData return true")
 			}
-			if !f.HasFlowControlBlockedStreams() {
-				t.Fatal("expected HasFlowControlBlockedStreams to be true while 'bar' is pending")
+			if !f.HasPendingData() {
+				t.Fatal("expected HasPendingData to be true while 'bar' is pending")
 			}
 			s.reportApplicationLimited()
 			if h.calls != 0 {
@@ -132,8 +132,8 @@ func TestApplicationLimitedIgnoresFlowControlBlockedStreams(t *testing.T) {
 				if f.HasData() {
 					t.Fatal("still-blocked stream must not make framer.HasData return true")
 				}
-				if !f.HasFlowControlBlockedStreams() {
-					t.Fatal("expected HasFlowControlBlockedStreams to stay true while second window is still 0")
+				if !f.HasPendingData() {
+					t.Fatal("expected HasPendingData to stay true while second window is still 0")
 				}
 				s.reportApplicationLimited()
 				if h.calls != 0 {
@@ -148,7 +148,7 @@ func TestApplicationLimitedIgnoresFlowControlBlockedStreams(t *testing.T) {
 			if len(sfs) != 1 || string(sfs[0].Frame.Data) != "bar" {
 				t.Fatalf("second Append got %d stream frames, want single 'bar'", len(sfs))
 			}
-			if f.HasData() || f.HasFlowControlBlockedStreams() {
+			if f.HasData() || f.HasPendingData() {
 				t.Fatal("expected drained stream to leave framer empty and unblocked")
 			}
 			s.reportApplicationLimited()
@@ -174,18 +174,56 @@ func TestApplicationLimitedClearsCanceledFlowControlBlockedStream(t *testing.T) 
 		t.Fatalf("Write failed: %v", err)
 	}
 	_, _, _ = f.Append(nil, nil, 1000, time.Now(), protocol.Version1)
-	if !f.HasFlowControlBlockedStreams() {
-		t.Fatal("expected stream to be tracked as flow-control blocked")
+	if !f.HasPendingData() {
+		t.Fatal("expected stream to be tracked as pending while flow-control blocked")
 	}
 
 	// Cancel the stream and pop its RESET_STREAM frame; no pending stream data remains.
 	str.CancelWrite(0)
 	_, _, _ = f.Append(nil, nil, 1000, time.Now(), protocol.Version1)
-	if f.HasFlowControlBlockedStreams() {
-		t.Fatal("canceled stream must not keep HasFlowControlBlockedStreams true")
+	if f.HasPendingData() {
+		t.Fatal("canceled stream must not keep HasPendingData true")
 	}
 	s.reportApplicationLimited()
 	if h.calls != 1 {
 		t.Fatalf("expected 1 application-limited report after canceling blocked stream, got %d", h.calls)
+	}
+}
+
+func TestApplicationLimitedAtomicAcrossBlockedToActiveTransition(t *testing.T) {
+	connFC := flowcontrol.NewConnectionFlowController(0, 0, nil, nil, nil)
+	connFC.UpdateSendWindow(100)
+	f := newFramer(connFC)
+	sender := &framerStreamSender{framer: f}
+	streamFC := flowcontrol.NewStreamFlowController(4, connFC, 0, 0, 3, nil, nil)
+	str := newSendStream(context.Background(), 4, sender, streamFC)
+
+	h := &applicationLimitedHandler{}
+	s := &connection{sentPacketHandler: h, framer: f, retransmissionQueue: &retransmissionQueue{}}
+
+	if _, err := str.Write([]byte("foobar")); err != nil {
+		t.Fatalf("Write failed: %v", err)
+	}
+	_, _, _ = f.Append(nil, nil, 1000, time.Now(), protocol.Version1)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 5000 {
+			f.AddActiveStream(4, str)
+			// Re-block by popping while stream window stays 0.
+			_, _, _ = f.Append(nil, nil, 1000, time.Now(), protocol.Version1)
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			if h.calls != 0 {
+				t.Fatalf("concurrent blocked<->active transitions falsely reported application-limited %d times", h.calls)
+			}
+			return
+		default:
+			s.reportApplicationLimited()
+		}
 	}
 }
