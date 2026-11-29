@@ -2025,7 +2025,7 @@ func (s *connection) reportApplicationLimited() {
 	if s.sendQueue != nil && s.sendQueue.WouldBlock() {
 		return
 	}
-	if s.framer.HasData() || s.retransmissionQueue.HasAppData() ||
+	if s.framer.HasData() || s.framer.HasFlowControlBlockedStreams() || s.retransmissionQueue.HasAppData() ||
 		(s.datagramQueue != nil && s.datagramQueue.Peek() != nil) {
 		return
 	}

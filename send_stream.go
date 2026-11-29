@@ -228,8 +228,12 @@ func (s *sendStream) popStreamFrame(maxBytes protocol.ByteCount, v protocol.Vers
 		s.numOutstandingFrames++
 	}
 	state := sendStateIdle
-	if hasMoreData && blocked == nil {
-		state = s.sendState()
+	if hasMoreData {
+		if blocked != nil {
+			state = sendStateStreamBlocked
+		} else {
+			state = s.sendState()
+		}
 	}
 	s.mutex.Unlock()
 
@@ -250,7 +254,7 @@ func (s *sendStream) sendState() sendState {
 	}
 	// The stream is queued again when it receives a MAX_STREAM_DATA frame.
 	if s.flowController.IsBlocked() {
-		return sendStateIdle
+		return sendStateStreamBlocked
 	}
 	if s.flowController.IsConnectionBlocked() {
 		return sendStateConnBlocked
@@ -376,6 +380,13 @@ func (s *sendStream) hasData() bool {
 	hasData := len(s.dataForWriting) > 0
 	s.mutex.Unlock()
 	return hasData
+}
+
+func (s *sendStream) hasPendingStreamData() bool {
+	s.mutex.Lock()
+	has := s.finalError == nil && (len(s.dataForWriting) > 0 || s.nextFrame != nil || len(s.retransmissionQueue) > 0)
+	s.mutex.Unlock()
+	return has
 }
 
 func (s *sendStream) getDataForWriting(f *wire.StreamFrame, maxBytes protocol.ByteCount) {

@@ -27,13 +27,16 @@ const maxStreamControlFrameSize = 25
 type sendState uint8
 
 const (
-	// The stream has nothing to send, or is blocked on stream flow control.
-	// It is queued again when it has data to send, or receives a MAX_STREAM_DATA frame.
+	// The stream has nothing to send.
 	sendStateIdle sendState = iota
 	// The stream has more data to send.
 	sendStateReady
 	// The stream has more data to send, but is blocked on connection flow control.
 	sendStateConnBlocked
+	// The stream has more data to send, but is blocked on stream flow control
+	// (possibly also on connection flow control). It is queued again when it
+	// receives a MAX_STREAM_DATA frame, or has data not requiring flow control.
+	sendStateStreamBlocked
 )
 
 type streamControlFrameGetter interface {
@@ -43,10 +46,14 @@ type streamControlFrameGetter interface {
 type framer struct {
 	mutex sync.Mutex
 
-	activeStreams            map[protocol.StreamID]sendStreamI
+	activeStreams map[protocol.StreamID]sendStreamI
 	// Streams blocked on connection flow control aren't in the active queue.
 	// They are queued again when the connection's send window increases.
-	connBlockedStreams       map[protocol.StreamID]sendStreamI
+	connBlockedStreams map[protocol.StreamID]sendStreamI
+	// Streams blocked on stream flow control aren't in the active queue.
+	// They are tracked here so application-limited detection does not confuse
+	// peer flow-control backpressure with exhausted application supply.
+	streamBlockedStreams     map[protocol.StreamID]sendStreamI
 	streamQueue              ringbuffer.RingBuffer[protocol.StreamID]
 	streamsWithControlFrames map[protocol.StreamID]streamControlFrameGetter
 
@@ -61,6 +68,7 @@ func newFramer(connFlowController flowcontrol.ConnectionFlowController) *framer 
 	return &framer{
 		activeStreams:            make(map[protocol.StreamID]sendStreamI),
 		connBlockedStreams:       make(map[protocol.StreamID]sendStreamI),
+		streamBlockedStreams:     make(map[protocol.StreamID]sendStreamI),
 		streamsWithControlFrames: make(map[protocol.StreamID]streamControlFrameGetter),
 		connFlowController:       connFlowController,
 	}
@@ -76,6 +84,31 @@ func (f *framer) HasData() bool {
 	f.controlFrameMutex.Lock()
 	defer f.controlFrameMutex.Unlock()
 	return len(f.streamsWithControlFrames) > 0 || len(f.controlFrames) > 0 || len(f.pathResponses) > 0
+}
+
+// HasFlowControlBlockedStreams reports whether any stream has pending data
+// blocked by connection-level or stream-level flow control (not exhausted
+// application supply).
+func (f *framer) HasFlowControlBlockedStreams() bool {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	if f.hasLiveBlockedStreamLocked(f.connBlockedStreams) {
+		return true
+	}
+	return f.hasLiveBlockedStreamLocked(f.streamBlockedStreams)
+}
+
+func (f *framer) hasLiveBlockedStreamLocked(streams map[protocol.StreamID]sendStreamI) bool {
+	for id, str := range streams {
+		if checker, ok := str.(interface{ hasPendingStreamData() bool }); ok {
+			if !checker.hasPendingStreamData() {
+				delete(streams, id)
+				continue
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func (f *framer) QueueControlFrame(frame wire.Frame) {
@@ -252,9 +285,10 @@ func (f *framer) QueuedTooManyControlFrames() bool {
 func (f *framer) AddActiveStream(id protocol.StreamID, str sendStreamI) {
 	f.mutex.Lock()
 	if _, ok := f.activeStreams[id]; !ok {
-		// A stream blocked on connection flow control is queued again,
-		// since it might now have data that doesn't need flow control credit (e.g. a FIN or retransmission).
+		// A stream blocked on flow control is queued again, since it might now
+		// have flow control credit or data that doesn't need credit (e.g. FIN or retransmission).
 		delete(f.connBlockedStreams, id)
+		delete(f.streamBlockedStreams, id)
 		f.streamQueue.PushBack(id)
 		f.activeStreams[id] = str
 	}
@@ -274,6 +308,7 @@ func (f *framer) RemoveActiveStream(id protocol.StreamID) {
 	f.mutex.Lock()
 	delete(f.activeStreams, id)
 	delete(f.connBlockedStreams, id)
+	delete(f.streamBlockedStreams, id)
 	// We don't delete the stream from the streamQueue,
 	// since we'd have to iterate over the ringbuffer.
 	// Instead, we check if the stream is still in activeStreams when appending STREAM frames.
@@ -320,6 +355,9 @@ func (f *framer) getNextStreamFrame(maxLen protocol.ByteCount, v protocol.Versio
 	case sendStateConnBlocked:
 		delete(f.activeStreams, id)
 		f.connBlockedStreams[id] = str
+	case sendStateStreamBlocked:
+		delete(f.activeStreams, id)
+		f.streamBlockedStreams[id] = str
 	}
 	// Note that the frame.Frame can be nil:
 	// * if the stream was canceled after it said it had data
@@ -337,6 +375,7 @@ func (f *framer) Handle0RTTRejection() {
 	f.streamQueue.Clear()
 	clear(f.activeStreams)
 	clear(f.connBlockedStreams)
+	clear(f.streamBlockedStreams)
 	var j int
 	for i, frame := range f.controlFrames {
 		switch frame.(type) {

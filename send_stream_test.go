@@ -479,7 +479,7 @@ func TestSendStreamFlowControlBlocked(t *testing.T) {
 	mockFC.EXPECT().AddBytesSent(protocol.ByteCount(3))
 	mockFC.EXPECT().IsNewlyBlocked().Return(true)
 	frame, blocked, state := str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
-	require.Equal(t, sendStateIdle, state)
+	require.Equal(t, sendStateStreamBlocked, state)
 	require.EqualExportedValues(t,
 		&wire.StreamFrame{StreamID: streamID, Data: []byte("foo"), DataLenPresent: true},
 		frame.Frame,
@@ -491,7 +491,7 @@ func TestSendStreamFlowControlBlocked(t *testing.T) {
 	frame, blocked, state = str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
 	require.Nil(t, frame.Frame)
 	require.Nil(t, blocked)
-	require.Equal(t, sendStateIdle, state)
+	require.Equal(t, sendStateStreamBlocked, state)
 
 	_, ok, hasMore := str.getControlFrame(time.Now())
 	require.False(t, ok)
