@@ -2128,6 +2128,13 @@ func maxPacketSizeForGSOBuffer(buf *packetBuffer, maxSize protocol.ByteCount) pr
 	return min(maxSize, buf.Cap()-buf.Len())
 }
 
+// maxGSOSegments caps how many packets one UDP_SEGMENT send merges. Linux
+// rejects more than 128 segments (UDP_MAX_SEGMENTS) with EINVAL, which the
+// send conn takes as "no GSO on this path": it resends the batch one packet
+// per syscall and drops GSO for the rest of the connection. Half the kernel's
+// limit leaves room for drivers with a lower one while still amortizing sends.
+const maxGSOSegments = 64
+
 func (s *connection) sendPacketsWithGSO(now time.Time) error {
 	maxSize := s.maxPacketSize()
 
@@ -2154,6 +2161,7 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 	// throughput, measured on loopback).
 	var segSize protocol.ByteCount
 	var lastSize protocol.ByteCount
+	var segments int
 	var stopMerging bool
 	for {
 		// Each GSO batch gets its own buffer: sendQueue.Send hands the
@@ -2164,6 +2172,7 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 		buf := getLargePacketBuffer()
 		for {
 			var dontSendMore bool
+			buffered := buf.Len()
 			packetMaxSize := maxPacketSizeForGSOBuffer(buf, maxSize)
 			size, err := s.appendOneShortHeaderPacket(buf, packetMaxSize, ecn, now)
 			if err != nil {
@@ -2209,11 +2218,15 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 						return errSendQueueStopped
 					}
 				}
+				// The peeled packet was registered with ecn, so the new batch
+				// keeps that marking. If the mode changed as it was packed, the
+				// marking check below sends it on its own before any packet
+				// takes the new one.
 				buf = oversize
 				segSize = size
 				lastSize = size
+				segments = 1
 				stopMerging = false
-				ecn = s.sentPacketHandler.ECNMode(true)
 			} else if stopMerging || size != lastSize {
 				// First packet of a different (smaller) size: it
 				// stays in the buffer as the batch's last segment.
@@ -2221,6 +2234,9 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 				lastSize = size
 			} else {
 				lastSize = size
+			}
+			if buf.Len() > buffered {
+				segments++
 			}
 
 			if !dontSendMore {
@@ -2245,7 +2261,8 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 			// 4. We still have enough space for another full-size packet in the buffer
 			//    (keeping packetMaxSize == maxSize so DATAGRAM packing never sees an
 			//    artificially truncated tail budget and drops valid queued frames)
-			if !dontSendMore && !stopMerging && segSize > 0 && size == segSize && nextECN == ecn && buf.Len()+maxSize <= buf.Cap() {
+			// 5. The kernel accepts the segment count (see maxGSOSegments).
+			if !dontSendMore && !stopMerging && segSize > 0 && size == segSize && nextECN == ecn && segments < maxGSOSegments && buf.Len()+maxSize <= buf.Cap() {
 				continue
 			}
 
@@ -2256,6 +2273,7 @@ func (s *connection) sendPacketsWithGSO(now time.Time) error {
 			// first packet determines the new segment size.
 			segSize = 0
 			lastSize = 0
+			segments = 0
 			stopMerging = false
 			ecn = nextECN
 

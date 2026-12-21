@@ -137,7 +137,8 @@ func newDatagramQueue(hasData func(), logger utils.Logger) *datagramQueue {
 		closed:        make(chan struct{}),
 		logger:        logger,
 	}
-	q.rcvQueue.Init(maxDatagramRcvQueueLen)
+	// The receive ring is allocated lazily on the first incoming DATAGRAM
+	// frame so stream-only QUIC connections do not preallocate 512 slots.
 	return q
 }
 
@@ -262,6 +263,9 @@ func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
 	wire.PutDatagramFrame(f)
 	var queued bool
 	h.rcvMx.Lock()
+	if h.rcvQueue.Cap() == 0 {
+		h.rcvQueue.Init(maxDatagramRcvQueueLen)
+	}
 	if h.rcvQueue.Len() < maxDatagramRcvQueueLen {
 		h.rcvQueue.PushBack(buf)
 		queued = true

@@ -24,6 +24,12 @@ func (r *RingBuffer[T]) Len() int {
 	return r.tailPos - r.headPos + len(r.ring)
 }
 
+// Cap returns how many elements the ring buffer holds before it has to grow.
+// It is 0 until Init or the first PushBack.
+func (r *RingBuffer[T]) Cap() int {
+	return len(r.ring)
+}
+
 // Empty says if the ring buffer is empty.
 func (r *RingBuffer[T]) Empty() bool {
 	return !r.full && r.headPos == r.tailPos
