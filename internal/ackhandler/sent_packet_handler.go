@@ -407,7 +407,8 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 
 	pnSpace.largestAcked = max(pnSpace.largestAcked, largestAcked)
 
-	if err := h.detectLostPackets(rcvTime, encLevel, cc); err != nil {
+	probeBytesLost, err := h.detectLostPackets(rcvTime, encLevel, cc)
+	if err != nil {
 		h.resetEventSlices()
 		return false, err
 	}
@@ -429,7 +430,13 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 	}
 
 	if len(h.ackedPacketsInfo) != 0 || len(h.lostPacketsInfo) != 0 || (ecnDelta.Valid && ecnDelta.ECNCE > 0) {
-		h.dispatchCongestionEvent(cc, encLevel, priorInFlight, rcvTime, ecnDelta, false)
+		adjustedPrior := priorInFlight
+		if probeBytesLost <= adjustedPrior {
+			adjustedPrior -= probeBytesLost
+		} else {
+			adjustedPrior = 0
+		}
+		h.dispatchCongestionEvent(cc, encLevel, adjustedPrior, rcvTime, ecnDelta, false)
 	}
 
 	// After this point, we must not use ackedPackets any longer!
@@ -553,11 +560,14 @@ func (h *sentPacketHandler) getLossTimeAndSpace() (time.Time, protocol.Encryptio
 }
 
 func (h *sentPacketHandler) getScaledPTO(includeMaxAckDelay bool) time.Duration {
-	pto := h.rttStats.PTO(includeMaxAckDelay) << h.ptoCount
-	if pto > maxPTODuration || pto <= 0 {
+	pto := h.rttStats.PTO(includeMaxAckDelay)
+	if pto <= 0 || pto >= maxPTODuration {
 		return maxPTODuration
 	}
-	return pto
+	if h.ptoCount >= 63 || pto > maxPTODuration>>h.ptoCount {
+		return maxPTODuration
+	}
+	return pto << h.ptoCount
 }
 
 // same logic as getLossTimeAndSpace, but for lastAckElicitingPacketTime instead of lossTime
@@ -662,7 +672,7 @@ func (h *sentPacketHandler) detectLostPackets(
 	now time.Time,
 	encLevel protocol.EncryptionLevel,
 	cc congestion.SendAlgorithmWithDebugInfos,
-) error {
+) (protocol.ByteCount, error) {
 	h.lostPacketsInfo = h.lostPacketsInfo[:0]
 	pnSpace := h.getPacketNumberSpace(encLevel)
 	pnSpace.lossTime = time.Time{}
@@ -677,6 +687,7 @@ func (h *sentPacketHandler) detectLostPackets(
 	lostSendTime := now.Add(-lossDelay)
 
 	priorInFlight := h.bytesInFlight
+	var probeBytesLost protocol.ByteCount
 	err := pnSpace.history.Iterate(func(p *packet) (bool, error) {
 		if p.PacketNumber > pnSpace.largestAcked {
 			return false, nil
@@ -718,14 +729,23 @@ func (h *sentPacketHandler) detectLostPackets(
 				h.removeFromBytesInFlight(p)
 				h.queueFramesForRetransmission(p)
 				if !p.IsPathMTUProbePacket {
-					cc.OnCongestionEvent(p.PacketNumber, p.Length, priorInFlight)
+					adjustedPrior := priorInFlight
+					if probeBytesLost <= adjustedPrior {
+						adjustedPrior -= probeBytesLost
+					} else {
+						adjustedPrior = 0
+					}
+					cc.OnCongestionEvent(p.PacketNumber, p.Length, adjustedPrior)
 					h.lostPacketsInfo = append(h.lostPacketsInfo, congestionExt.LostPacketInfo{
 						PacketNumber: congestionExt.PacketNumber(p.PacketNumber),
 						BytesLost:    congestionExt.ByteCount(p.Length),
 					})
-				} else if encLevel == protocol.Encryption1RTT || encLevel == protocol.Encryption0RTT {
-					if neuter, ok := cc.(interface{ OnPacketNeutered(congestionExt.PacketNumber) }); ok {
-						neuter.OnPacketNeutered(congestionExt.PacketNumber(p.PacketNumber))
+				} else {
+					probeBytesLost += p.Length
+					if encLevel == protocol.Encryption1RTT || encLevel == protocol.Encryption0RTT {
+						if neuter, ok := cc.(interface{ OnPacketNeutered(congestionExt.PacketNumber) }); ok {
+							neuter.OnPacketNeutered(congestionExt.PacketNumber(p.PacketNumber))
+						}
 					}
 				}
 				if encLevel == protocol.Encryption1RTT && h.ecnTracker != nil {
@@ -735,7 +755,7 @@ func (h *sentPacketHandler) detectLostPackets(
 		}
 		return true, nil
 	})
-	return err
+	return probeBytesLost, err
 }
 
 func (h *sentPacketHandler) OnLossDetectionTimeout(now time.Time) error {
@@ -751,12 +771,19 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now time.Time) error {
 		// Early retransmit or time loss detection
 		cc := h.getCongestionControl()
 		priorInFlight := h.bytesInFlight
-		if err := h.detectLostPackets(now, encLevel, cc); err != nil {
+		probeBytesLost, err := h.detectLostPackets(now, encLevel, cc)
+		if err != nil {
 			h.resetEventSlices()
 			return err
 		}
 		if len(h.lostPacketsInfo) > 0 {
-			h.dispatchCongestionEvent(cc, encLevel, priorInFlight, now, congestionExt.ECNDelta{}, true)
+			adjustedPrior := priorInFlight
+			if probeBytesLost <= adjustedPrior {
+				adjustedPrior -= probeBytesLost
+			} else {
+				adjustedPrior = 0
+			}
+			h.dispatchCongestionEvent(cc, encLevel, adjustedPrior, now, congestionExt.ECNDelta{}, true)
 		}
 		h.resetEventSlices()
 		return nil
@@ -767,7 +794,7 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now time.Time) error {
 	// However, there's no way to reset the timer in the connection.
 	// When OnLossDetectionTimeout is called, we therefore need to make sure that there are
 	// actually packets outstanding.
-	if h.bytesInFlight == 0 && !h.peerCompletedAddressValidation {
+	if !h.hasOutstandingCryptoPackets() && !h.peerCompletedAddressValidation {
 		h.ptoCount++
 		h.numProbesToSend++
 		if h.initialPackets != nil {

@@ -65,7 +65,7 @@ func newSendConn(c rawConn, remote net.Addr, info packetInfo, logger utils.Logge
 func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 	remoteAddr := c.remoteAddr.Load().(net.Addr)
 	err := c.writePacket(p, remoteAddr, c.packetInfoOOB, gsoSize, ecn)
-	if err != nil && isGSOError(err) {
+	if err != nil && gsoSize > 0 && len(p) > int(gsoSize) && isGSOError(err) {
 		// disable GSO for future calls
 		c.gotGSOError = true
 		if c.logger.Debug() {

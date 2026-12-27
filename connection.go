@@ -151,6 +151,7 @@ type connection struct {
 
 	currentMTU             atomic.Uint32
 	maxPayloadSizeEstimate atomic.Uint32
+	mtuDiscovered          atomic.Bool
 
 	initialStream       *cryptoStream
 	handshakeStream     *cryptoStream
@@ -854,6 +855,11 @@ func (s *connection) handleHandshakeConfirmed(now time.Time) error {
 
 	if !s.config.DisablePathMTUDiscovery && s.conn.capabilities().DF {
 		s.mtuDiscoverer.Start(now)
+		if f, ok := s.mtuDiscoverer.(*mtuFinder); ok && f.done() {
+			s.mtuDiscovered.Store(true)
+		}
+	} else {
+		s.mtuDiscovered.Store(true)
 	}
 	return nil
 }
@@ -1956,13 +1962,15 @@ func (s *connection) applyTransportParameters() {
 	if params.MaxUDPPayloadSize > 0 && params.MaxUDPPayloadSize < maxPacketSize {
 		maxPacketSize = params.MaxUDPPayloadSize
 	}
-	s.mtuDiscoverer = newMTUDiscoverer(
+	finder := newMTUDiscoverer(
 		s.rttStats,
 		protocol.ByteCount(s.config.InitialPacketSize),
 		maxPacketSize,
 		s.onMTUIncreased,
 		s.tracer,
 	)
+	finder.onDone = func() { s.mtuDiscovered.Store(true) }
+	s.mtuDiscoverer = finder
 }
 
 func (s *connection) triggerSending(now time.Time) error {
@@ -2616,6 +2624,12 @@ func (s *connection) MaxDatagramPayloadSize() int {
 		return 0
 	}
 	return int(s.currentMaxDatagramDataLen())
+}
+
+// PathMTUDiscovered reports whether path MTU discovery for this connection
+// has settled (either converged or disabled/unsupported on the socket).
+func (s *connection) PathMTUDiscovered() bool {
+	return s.mtuDiscovered.Load()
 }
 
 func (s *connection) SendDatagram(p []byte) error {

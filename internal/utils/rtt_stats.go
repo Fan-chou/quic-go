@@ -49,7 +49,11 @@ func (r *RTTStats) MaxAckDelay() time.Duration { return r.maxAckDelay }
 // PTO gets the probe timeout duration.
 func (r *RTTStats) PTO(includeMaxAckDelay bool) time.Duration {
 	if !r.hasMeasurement {
-		return 2 * DefaultInitialRTT
+		pto := 2 * DefaultInitialRTT
+		if includeMaxAckDelay {
+			pto += r.MaxAckDelay()
+		}
+		return pto
 	}
 	pto := r.SmoothedRTT() + max(4*r.MeanDeviation(), protocol.TimerGranularity)
 	if includeMaxAckDelay {

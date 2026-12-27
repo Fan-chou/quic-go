@@ -1112,3 +1112,64 @@ func TestSentPacketHandlerECN(t *testing.T) {
 	require.NotEmpty(t, congEvents)
 	require.Equal(t, pns[0], congEvents[len(congEvents)-1])
 }
+
+func TestSentPacketHandlerZeroRTTAntiDeadlockProbe(t *testing.T) {
+	sph := newSentPacketHandler(
+		0,
+		1200,
+		&utils.RTTStats{},
+		false,
+		true,
+		protocol.PerspectiveClient,
+		nil,
+		utils.DefaultLogger,
+	)
+	now := time.Now()
+	sph.SentPacket(now, 0, protocol.InvalidPacketNumber, []StreamFrame{{Frame: &wire.StreamFrame{Data: []byte("0rtt")}}}, nil, protocol.Encryption0RTT, protocol.ECNUnsupported, 1200, false)
+	require.Equal(t, protocol.ByteCount(1200), sph.getBytesInFlight())
+	require.False(t, sph.peerCompletedAddressValidation)
+	require.False(t, sph.hasOutstandingCryptoPackets())
+
+	require.NoError(t, sph.OnLossDetectionTimeout(now.Add(time.Second)))
+	require.Equal(t, SendPTOInitial, sph.SendMode(now.Add(time.Second)))
+}
+
+func TestSentPacketHandlerScaledPTOOverflowProtection(t *testing.T) {
+	rttStats := &utils.RTTStats{}
+	rttStats.UpdateRTT(100*time.Millisecond, 0)
+	sph := newSentPacketHandler(0, 1200, rttStats, false, false, protocol.PerspectiveClient, nil, utils.DefaultLogger)
+	for _, count := range []uint32{60, 62, 63, 64, 100} {
+		sph.ptoCount = count
+		require.Equal(t, maxPTODuration, sph.getScaledPTO(true), "ptoCount=%d", count)
+	}
+}
+
+func TestSentPacketHandlerProbeBytesLostAdjustsPriorInFlight(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	cong := mocks.NewMockSendAlgorithmWithDebugInfos(mockCtrl)
+	sph := newSentPacketHandler(0, 1200, &utils.RTTStats{}, false, false, protocol.PerspectiveClient, nil, utils.DefaultLogger)
+	sph.congestion = cong
+	sph.peerCompletedAddressValidation = true
+	now := time.Now()
+	sph.DropPackets(protocol.EncryptionInitial, now)
+	sph.DropPackets(protocol.EncryptionHandshake, now)
+	sph.handshakeConfirmed = true
+
+	cong.EXPECT().OnPacketSent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), true).AnyTimes()
+	cong.EXPECT().MaybeExitSlowStart().AnyTimes()
+	cong.EXPECT().OnPacketAcked(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+	cong.EXPECT().GetCongestionWindow().Return(protocol.ByteCount(100000)).AnyTimes()
+
+	sph.SentPacket(now, 0, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}}}, protocol.Encryption1RTT, protocol.ECNUnsupported, 1200, true)
+	sph.SentPacket(now, 1, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}}}, protocol.Encryption1RTT, protocol.ECNUnsupported, 1000, false)
+	sph.SentPacket(now, 2, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}}}, protocol.Encryption1RTT, protocol.ECNUnsupported, 1000, false)
+	sph.SentPacket(now, 3, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}}}, protocol.Encryption1RTT, protocol.ECNUnsupported, 1000, false)
+	sph.SentPacket(now, 4, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}}}, protocol.Encryption1RTT, protocol.ECNUnsupported, 1000, false)
+
+	// total in flight = 1200 (MTU probe pn 0) + 4000 (regular pn 1..4) = 5200.
+	// ACKing pn 4 marks pn 0 (probe, 1200) and pn 1 (regular, 1000) lost.
+	// priorInFlight passed for pn 1 must exclude the lost probe (5200 - 1200 = 4000).
+	cong.EXPECT().OnCongestionEvent(protocol.PacketNumber(1), protocol.ByteCount(1000), protocol.ByteCount(4000))
+	_, err := sph.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(4)}, protocol.Encryption1RTT, now.Add(10*time.Millisecond))
+	require.NoError(t, err)
+}

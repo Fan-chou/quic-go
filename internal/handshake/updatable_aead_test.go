@@ -209,6 +209,22 @@ func TestKeyUpdates(t *testing.T) {
 	require.Equal(t, msg, string(decrypted))
 }
 
+func TestKeyUpdateUsesVersionSpecificLabel(t *testing.T) {
+	cs := cipherSuites[0]
+	secret := make([]byte, cs.Hash.Size())
+	for i := range secret {
+		secret[i] = byte(i + 1)
+	}
+	v1 := newUpdatableAEAD(&utils.RTTStats{}, nil, utils.DefaultLogger, protocol.Version1)
+	v2 := newUpdatableAEAD(&utils.RTTStats{}, nil, utils.DefaultLogger, protocol.Version2)
+
+	ts1 := v1.getNextTrafficSecret(cs.Hash, secret)
+	ts2 := v2.getNextTrafficSecret(cs.Hash, secret)
+	require.Equal(t, hkdfExpandLabel(cs.Hash, secret, []byte{}, "quic ku", cs.Hash.Size()), ts1)
+	require.Equal(t, hkdfExpandLabel(cs.Hash, secret, []byte{}, "quicv2 ku", cs.Hash.Size()), ts2)
+	require.NotEqual(t, ts1, ts2)
+}
+
 // func TestUpdatesKeysWhenReceivingPacketWithNextKeyPhase(t *testing.T) {
 // 	rttStats := utils.RTTStats{}
 // 	mockCtrl := gomock.NewController(t)

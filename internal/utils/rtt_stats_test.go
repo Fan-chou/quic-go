@@ -116,3 +116,10 @@ func TestRTTMeasurementAfterRestore(t *testing.T) {
 	require.Equal(t, rtt, rttStats.LatestRTT())
 	require.Equal(t, rtt, rttStats.SmoothedRTT())
 }
+
+func TestRTTStatsPTOWithoutMeasurementIncludesMaxAckDelay(t *testing.T) {
+	var rttStats RTTStats
+	rttStats.SetMaxAckDelay(25 * time.Millisecond)
+	require.Equal(t, 2*DefaultInitialRTT, rttStats.PTO(false))
+	require.Equal(t, 2*DefaultInitialRTT+25*time.Millisecond, rttStats.PTO(true))
+}

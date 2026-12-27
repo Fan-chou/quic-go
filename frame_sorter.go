@@ -27,9 +27,10 @@ type frameSorterEntry struct {
 }
 
 type frameSorter struct {
-	queue   map[protocol.ByteCount]frameSorterEntry
-	readPos protocol.ByteCount
-	gapTree *tree.Btree[utils.ByteInterval]
+	queue        map[protocol.ByteCount]frameSorterEntry
+	readPos      protocol.ByteCount
+	peakQueueLen int
+	gapTree      *tree.Btree[utils.ByteInterval]
 }
 
 var errDuplicateStreamData = errors.New("duplicate stream data")
@@ -198,6 +199,9 @@ func (s *frameSorter) push(data []byte, offset protocol.ByteCount, releaser fram
 	}
 
 	s.queue[start] = frameSorterEntry{Data: data, Releaser: releaser}
+	if len(s.queue) > s.peakQueueLen {
+		s.peakQueueLen = len(s.queue)
+	}
 	return nil
 }
 
@@ -225,7 +229,17 @@ func (s *frameSorter) Pop() (protocol.ByteCount, []byte, frameReleaser) {
 	delete(s.queue, s.readPos)
 	offset := s.readPos
 	s.readPos += protocol.ByteCount(len(entry.Data))
+	s.compactIfNeeded()
 	return offset, entry.Data, entry.Releaser
+}
+
+// compactIfNeeded replaces the queue map once it drains after a reorder spike
+// so oversized hash buckets are released on long-lived streams.
+func (s *frameSorter) compactIfNeeded() {
+	if len(s.queue) == 0 && s.peakQueueLen >= 64 {
+		s.queue = make(map[protocol.ByteCount]frameSorterEntry)
+		s.peakQueueLen = 0
+	}
 }
 
 // ReadPos returns the offset of the next byte that will be popped.
@@ -236,6 +250,16 @@ func (s *frameSorter) ReadPos() protocol.ByteCount {
 // HasMoreData says if there is any more data queued at *any* offset.
 func (s *frameSorter) HasMoreData() bool {
 	return len(s.queue) > 0
+}
+
+// HasCompleteData reports whether all bytes in [0, finalOffset) have been
+// received without gaps.
+func (s *frameSorter) HasCompleteData(finalOffset protocol.ByteCount) bool {
+	if finalOffset == protocol.MaxByteCount {
+		return false
+	}
+	head := s.gapTree.Head()
+	return head == nil || head.Start >= finalOffset
 }
 
 // releaseAll returns every queued frame to its pool, including frames sitting
@@ -249,4 +273,5 @@ func (s *frameSorter) releaseAll() {
 		}
 		delete(s.queue, pos)
 	}
+	s.compactIfNeeded()
 }

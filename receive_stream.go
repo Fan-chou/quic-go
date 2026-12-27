@@ -42,6 +42,9 @@ type receiveStream struct {
 	// currentFrameIsLast set, so without this flag the reader would mistake the
 	// shutdown for a natural EOF and silently lose the unread bytes.
 	shutdownTruncated bool
+	// shutdownCompleted is set when closeForShutdown found all bytes up to FIN
+	// already buffered locally, allowing the reader to drain cleanly to io.EOF.
+	shutdownCompleted bool
 
 	queuedStopSending   bool
 	queuedMaxStreamData bool
@@ -225,7 +228,7 @@ func (s *receiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 
 		// when a RESET_STREAM was received, the flow controller was already
 		// informed about the final byteOffset for this stream
-		if !s.cancelledRemotely {
+		if !s.cancelledRemotely && !s.shutdownCompleted {
 			hasStream, hasConn := s.flowController.AddBytesRead(protocol.ByteCount(m))
 			if hasStream {
 				s.queuedMaxStreamData = true
@@ -311,7 +314,7 @@ func (s *receiveStream) handleStreamFrame(frame *wire.StreamFrame, now time.Time
 }
 
 func (s *receiveStream) handleStreamFrameImpl(frame *wire.StreamFrame, now time.Time) error {
-	if s.closeForShutdownErr != nil {
+	if s.closeForShutdownErr != nil || s.shutdownCompleted {
 		// Stream is shutting down: don't queue the frame, return it now so it
 		// cannot be stranded after releasePendingFrames drained the queue.
 		frame.PutBack()
@@ -358,7 +361,7 @@ func (s *receiveStream) handleResetStreamFrame(frame *wire.ResetStreamFrame, now
 }
 
 func (s *receiveStream) handleResetStreamFrameImpl(frame *wire.ResetStreamFrame, now time.Time) error {
-	if s.closeForShutdownErr != nil {
+	if s.closeForShutdownErr != nil || s.shutdownCompleted {
 		return nil
 	}
 	if err := s.flowController.UpdateHighestReceived(frame.FinalSize, true, now); err != nil {
@@ -418,6 +421,12 @@ func (s *receiveStream) SetReadDeadline(t time.Time) error {
 // The peer will NOT be informed about this: the stream is closed without sending a FIN or RESET.
 func (s *receiveStream) closeForShutdown(err error) {
 	s.mutex.Lock()
+	if !s.cancelledLocally && !s.cancelledRemotely && s.frameQueue.HasCompleteData(s.finalOffset) {
+		s.shutdownCompleted = true
+		s.mutex.Unlock()
+		s.signalRead()
+		return
+	}
 	s.closeForShutdownErr = err
 	// Check before releasePendingFrames nils out currentFrame: a non-nil
 	// currentFrame means this shutdown drops bytes the application hasn't read

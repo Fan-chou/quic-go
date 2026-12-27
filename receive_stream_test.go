@@ -688,3 +688,41 @@ func TestReceiveStreamConcurrentReads(t *testing.T) {
 	require.Equal(t, protocol.ByteCount(6), bytesRead)
 	require.Equal(t, int32(1), numCompleted.Load())
 }
+
+func TestReceiveStreamCloseForShutdownPreservesCompleteData(t *testing.T) {
+	t.Run("complete stream drains to EOF", func(t *testing.T) {
+		mockCtrl := gomock.NewController(t)
+		mockFC := mocks.NewMockStreamFlowController(mockCtrl)
+		mockSender := NewMockStreamSender(mockCtrl)
+		str := newReceiveStream(42, mockSender, mockFC)
+
+		mockFC.EXPECT().UpdateHighestReceived(protocol.ByteCount(6), false, gomock.Any())
+		mockFC.EXPECT().UpdateHighestReceived(protocol.ByteCount(12), true, gomock.Any())
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 0, Data: []byte("hello ")}, time.Now()))
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 6, Data: []byte("world!"), Fin: true}, time.Now()))
+
+		str.closeForShutdown(errors.New("conn closed"))
+
+		mockSender.EXPECT().onStreamCompleted(protocol.StreamID(42))
+		got, err := io.ReadAll(str)
+		require.NoError(t, err)
+		require.Equal(t, []byte("hello world!"), got)
+	})
+
+	t.Run("incomplete stream with gap returns shutdown error", func(t *testing.T) {
+		mockCtrl := gomock.NewController(t)
+		mockFC := mocks.NewMockStreamFlowController(mockCtrl)
+		mockSender := NewMockStreamSender(mockCtrl)
+		str := newReceiveStream(42, mockSender, mockFC)
+
+		mockFC.EXPECT().UpdateHighestReceived(protocol.ByteCount(12), true, gomock.Any())
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 6, Data: []byte("world!"), Fin: true}, time.Now()))
+
+		shutdownErr := errors.New("conn closed")
+		str.closeForShutdown(shutdownErr)
+
+		_, err := str.Read(make([]byte, 16))
+		require.ErrorIs(t, err, shutdownErr)
+		require.False(t, str.frameQueue.HasMoreData())
+	})
+}

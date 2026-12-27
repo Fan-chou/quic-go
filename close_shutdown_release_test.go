@@ -142,10 +142,10 @@ func TestReceiveStreamShutdownTruncationReportsError(t *testing.T) {
 	str := newReceiveStream(42, mockSender, mockFC)
 
 	now := time.Now()
-	mockFC.EXPECT().UpdateHighestReceived(protocol.ByteCount(11), true, now)
+	mockFC.EXPECT().UpdateHighestReceived(protocol.ByteCount(11), false, now)
 	mockFC.EXPECT().AddBytesRead(protocol.ByteCount(4))
 	require.NoError(t, str.handleStreamFrame(
-		&wire.StreamFrame{Data: []byte("hello world"), Fin: true}, now))
+		&wire.StreamFrame{Data: []byte("hello world"), Fin: false}, now))
 
 	// Read only part of the frame, so currentFrame is still non-nil and holds
 	// the bytes the application hasn't seen yet.

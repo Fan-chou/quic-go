@@ -89,6 +89,7 @@ const (
 type mtuFinder struct {
 	lastProbeTime time.Time
 	mtuIncreased  func(protocol.ByteCount)
+	onDone        func()
 
 	rttStats *utils.RTTStats
 
@@ -208,6 +209,9 @@ func (h *mtuFinderAckHandler) OnAcked(wire.Frame) {
 		h.tracer.UpdatedMTU(size, h.done())
 	}
 	h.mtuIncreased(size)
+	if h.onDone != nil && h.done() {
+		h.onDone()
+	}
 }
 
 func (h *mtuFinderAckHandler) OnLost(wire.Frame) {
@@ -223,5 +227,8 @@ func (h *mtuFinderAckHandler) OnLost(wire.Frame) {
 			h.lost[i] = size
 			break
 		}
+	}
+	if h.onDone != nil && h.done() {
+		h.onDone()
 	}
 }

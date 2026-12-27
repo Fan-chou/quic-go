@@ -1494,3 +1494,19 @@ func testFrameSorterRandomized(t *testing.T, dataLen protocol.ByteCount, injectD
 		require.True(t, cb.WasCalled())
 	}
 }
+
+func TestFrameSorterCompactsAfterSpike(t *testing.T) {
+	s := newFrameSorter()
+	for i := 79; i >= 0; i-- {
+		require.NoError(t, s.Push([]byte("x"), protocol.ByteCount(i), nil))
+	}
+	require.GreaterOrEqual(t, s.peakQueueLen, 80)
+	for i := 0; i < 80; i++ {
+		_, data, _ := s.Pop()
+		require.Equal(t, []byte("x"), data)
+	}
+	require.False(t, s.HasMoreData())
+	require.Zero(t, s.peakQueueLen)
+	require.True(t, s.HasCompleteData(80))
+	require.False(t, s.HasCompleteData(81))
+}
